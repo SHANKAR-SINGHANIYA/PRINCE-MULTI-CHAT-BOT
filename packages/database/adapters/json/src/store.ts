@@ -64,7 +64,8 @@ export const getDb = async () => {
     // Spread DEFAULT_DB first so any table absent from an older database.json
     // is backfilled with [] — parsed content wins for all keys that already exist.
     dbCache = { ...DEFAULT_DB, ...(JSON.parse(content) as object) };
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     dbCache = { ...DEFAULT_DB };
   }
   return dbCache;
@@ -72,5 +73,7 @@ export const getDb = async () => {
 
 export const saveDb = async () => {
   if (!dbCache) return;
+  await fs.mkdir(path.dirname(DB_FILE), { recursive: true });
   await fs.writeFile(DB_FILE, JSON.stringify(dbCache, null, 2));
 };
+  
