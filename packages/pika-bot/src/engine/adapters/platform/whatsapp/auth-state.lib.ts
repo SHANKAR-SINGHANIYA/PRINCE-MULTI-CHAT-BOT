@@ -29,6 +29,7 @@ interface Attempt {
 
 const attempts = new Map<string, Attempt>();
 const bySession = new Map<string, string>();
+const updateVersions = new WeakMap<Attempt, number>();
 
 function sessionKey(userId: string, sessionId: string): string {
   return `${userId}:whatsapp:${sessionId}`;
@@ -37,6 +38,10 @@ function prune(): void {
   const now = Date.now();
   for (const [id, attempt] of attempts) {
     if (attempt.expiresAt <= now) {
+      if (attempt.requestPairingCode || attempt.status === 'linked') {
+        attempt.expiresAt = now + TTL_MS;
+        continue;
+      }
       attempts.delete(id);
       if (bySession.get(sessionKey(attempt.userId, attempt.sessionId)) === id) bySession.delete(sessionKey(attempt.userId, attempt.sessionId));
     }
@@ -63,12 +68,28 @@ export function updateWhatsAppAttempt(
   },
 ): void {
   const attempt = ensureWhatsAppLoginAttempt(userId, sessionId);
+  const version = (updateVersions.get(attempt) ?? 0) + 1;
+  updateVersions.set(attempt, version);
+  const { qr, ...fields } = update;
   if (update.status === 'waiting' && !('error' in update)) delete attempt.error;
-  if (update.qr) void QRCode.toDataURL(update.qr, { margin: 1 }).then((qr) => {
-    attempt.qr = qr;
-    attempt.status = 'qr';
-  });
-  Object.assign(attempt, update, { expiresAt: Date.now() + TTL_MS });
+  if (update.status === 'linked' || update.status === 'logged-out' || update.status === 'error') {
+    delete attempt.qr;
+    delete attempt.pairingCode;
+  }
+  if ('qr' in update) delete attempt.qr;
+  Object.assign(attempt, fields, { expiresAt: Date.now() + TTL_MS });
+  if (qr) {
+    void QRCode.toDataURL(qr, { margin: 1 }).then((dataUrl) => {
+      if (attempts.get(attempt.id) !== attempt || updateVersions.get(attempt) !== version) return;
+      attempt.qr = dataUrl;
+      attempt.status = 'qr';
+      delete attempt.error;
+    }).catch(() => {
+      if (attempts.get(attempt.id) !== attempt || updateVersions.get(attempt) !== version) return;
+      attempt.status = 'error';
+      attempt.error = 'Could not generate the WhatsApp QR code. Please restart the link.';
+    });
+  }
 }
 export function getWhatsAppAttempt(userId: string, sessionId: string, id: string): Attempt | null {
   prune();
@@ -79,18 +100,20 @@ export async function requestWhatsAppPairingCode(userId: string, sessionId: stri
   const attempt = getWhatsAppAttempt(userId, sessionId, id);
   if (!attempt?.requestPairingCode) throw new Error('WhatsApp session is not ready for pairing code');
   if (!/^\+[1-9]\d{7,14}$/.test(phone)) throw new Error('Phone number must be in E.164 format');
+  const handler = attempt.requestPairingCode;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const code = await Promise.race([
-    attempt.requestPairingCode(phone.replace(/\D/g, '')),
+    handler(phone.replace(/\D/g, '')),
     new Promise<never>((_, reject) => {
       timeout = setTimeout(() => reject(new WhatsAppPairingRequestTimeoutError()), PAIRING_REQUEST_TIMEOUT_MS);
     }),
   ]).finally(() => {
     if (timeout) clearTimeout(timeout);
   });
-  attempt.pairingCode = code;
-  attempt.status = 'pairing';
-  attempt.expiresAt = Date.now() + TTL_MS;
+  if (getWhatsAppAttempt(userId, sessionId, id) !== attempt || attempt.requestPairingCode !== handler) {
+    throw new Error('WhatsApp connection changed. Wait for a new QR and try again.');
+  }
+  updateWhatsAppAttempt(userId, sessionId, { status: 'pairing', pairingCode: code, qr: undefined, error: undefined });
   return code;
 }
 export function registerWhatsAppSocket(userId: string, sessionId: string, requestPairingCode: (phone: string) => Promise<string>): void {
