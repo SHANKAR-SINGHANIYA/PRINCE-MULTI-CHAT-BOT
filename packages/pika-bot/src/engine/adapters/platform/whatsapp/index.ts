@@ -23,7 +23,6 @@ import {
   parseWhatsAppOwnerCommand,
 } from './owner-control.lib.js';
 import {
-  deleteWhatsAppAuthDirectory,
   ensureWhatsAppLoginAttempt,
   registerWhatsAppSocket,
   unregisterWhatsAppSocket,
@@ -887,9 +886,7 @@ export function createWhatsAppListener(config: WhatsAppConfig): WhatsAppEmitter 
   let reconnectTimer: NodeJS.Timeout | null = null;
   let connectionWatchdog: NodeJS.Timeout | null = null;
   let reconnectAttempt = 0;
-  let pairingFallbackTimer: NodeJS.Timeout | null = null;
   let pairingCodeHandler: ((phone: string) => Promise<string>) | null = null;
-  let automaticPairingAttempted = false;
   let activeCommands = new Map<string, Record<string, unknown>>();
   const authDir = join(process.env['WHATSAPP_AUTH_DIR'] ?? 'data/whatsapp-auth', config.userId, config.sessionId);
 
@@ -902,10 +899,8 @@ export function createWhatsAppListener(config: WhatsAppConfig): WhatsAppEmitter 
         generation += 1;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         if (connectionWatchdog) clearTimeout(connectionWatchdog);
-        if (pairingFallbackTimer) clearTimeout(pairingFallbackTimer);
         reconnectTimer = null;
         connectionWatchdog = null;
-        pairingFallbackTimer = null;
         if (pairingCodeHandler) {
           unregisterWhatsAppSocket(config.userId, config.sessionId, pairingCodeHandler);
           pairingCodeHandler = null;
@@ -932,8 +927,11 @@ export function createWhatsAppListener(config: WhatsAppConfig): WhatsAppEmitter 
         console.info(
           `[whatsapp] Using WA Web version ${version.join('.')} (${isLatest ? 'live' : 'fallback'})`,
         );
+        runtime.mode = await readWhatsAppMode(config.userId, config.sessionId);
+        const ownerControl = await readWhatsAppOwnerControl(config.userId, config.sessionId);
+        runtime.remotePaused = ownerControl.paused;
         socket = makeWASocket({
-           auth: state as AuthenticationState,
+          auth: state as AuthenticationState,
           browser: Browsers.ubuntu('Chrome'),
           version,
           printQRInTerminal: false,
@@ -944,16 +942,11 @@ export function createWhatsAppListener(config: WhatsAppConfig): WhatsAppEmitter 
         pairingCodeHandler = activePairingCodeHandler;
         registerWhatsAppSocket(config.userId, config.sessionId, activePairingCodeHandler);
         runtime.socket = activeSocket;
-        runtime.mode = await readWhatsAppMode(config.userId, config.sessionId);
-        const ownerControl = await readWhatsAppOwnerControl(config.userId, config.sessionId);
-        runtime.remotePaused = ownerControl.paused;
         socket.ev.on('creds.update', saveCreds);
         socket.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
           if (stopped || currentGeneration !== generation) return;
           ensureWhatsAppLoginAttempt(config.userId, config.sessionId);
           if (qr) {
-            if (pairingFallbackTimer) clearTimeout(pairingFallbackTimer);
-            pairingFallbackTimer = null;
             updateWhatsAppAttempt(config.userId, config.sessionId, { qr });
             if (!qrReadyLogged) {
               qrReadyLogged = true;
@@ -1048,39 +1041,6 @@ export function createWhatsAppListener(config: WhatsAppConfig): WhatsAppEmitter 
               }
             }
           }, 60_000);
-        }
-        if (!state.creds.registered && config.phoneNumber && !automaticPairingAttempted) {
-          pairingFallbackTimer = setTimeout(() => {
-            pairingFallbackTimer = null;
-            if (stopped || currentGeneration !== generation || qrReadyLogged) return;
-            automaticPairingAttempted = true;
-            const phone = config.phoneNumber!.replace(/\D/g, '');
-            void Promise.race<string>([
-              activeSocket.requestPairingCode(phone),
-              new Promise<string>((_, reject) => {
-                setTimeout(() => reject(new Error('Pairing code request timed out')), 15_000);
-              }),
-            ])
-              .then((pairingCode) => {
-                updateWhatsAppAttempt(config.userId, config.sessionId, {
-                  pairingCode,
-                  status: 'pairing',
-                });
-                logger.info('[whatsapp] Pairing code login is ready');
-                console.info('[whatsapp] Pairing code login is ready');
-              })
-              .catch(async (error: unknown) => {
-                const message = error instanceof Error ? error.message : 'Pairing code request failed';
-                updateWhatsAppAttempt(config.userId, config.sessionId, {
-                  status: 'waiting',
-                  error: `${message}; resetting the incomplete login state…`,
-                });
-                logger.warn('[whatsapp] Pairing code fallback failed', { message });
-                console.warn(`[whatsapp] Pairing code fallback failed: ${message}`);
-                await deleteWhatsAppAuthDirectory(config.userId, config.sessionId);
-                activeSocket.ws.close();
-              });
-          }, 2_000);
         }
         socket.ev.on('messages.upsert', async ({ messages }) => {
           if (stopped || currentGeneration !== generation) return;
@@ -1191,10 +1151,13 @@ export function createWhatsAppListener(config: WhatsAppConfig): WhatsAppEmitter 
     generation += 1;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (connectionWatchdog) clearTimeout(connectionWatchdog);
-    if (pairingFallbackTimer) clearTimeout(pairingFallbackTimer);
     reconnectTimer = null;
     connectionWatchdog = null;
-    pairingFallbackTimer = null;
+    if (pairingCodeHandler) {
+      unregisterWhatsAppSocket(config.userId, config.sessionId, pairingCodeHandler);
+      pairingCodeHandler = null;
+    }
+    updateWhatsAppAttempt(config.userId, config.sessionId, { status: 'waiting', qr: undefined, pairingCode: undefined });
     socket?.ws?.close();
     socket = null;
     const runtime = getOrCreateWhatsAppRuntime(config.userId, config.sessionId);
