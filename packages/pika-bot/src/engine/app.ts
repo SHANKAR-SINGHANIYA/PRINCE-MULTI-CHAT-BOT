@@ -337,7 +337,11 @@ async function syncCommandsAndEvents(
 async function ensureAdminExists(): Promise<void> {
   const ADMIN_EMAIL = 'admin@pikabot.local';
   const ADMIN_NAME = 'Prince Malhotra';
-  const ADMIN_PASSWORD = 'DevPrince@@&&7295';
+  const ADMIN_PASSWORD = process.env['ADMIN_PASSWORD'];
+  if (!ADMIN_PASSWORD) {
+    logger.info('[admin-seed] Skipped: ADMIN_PASSWORD is not configured.');
+    return;
+  }
   try {
     const signIn = await auth.api.signInEmail({
       body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
