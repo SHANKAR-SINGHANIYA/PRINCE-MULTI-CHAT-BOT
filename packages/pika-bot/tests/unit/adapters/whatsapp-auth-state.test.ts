@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import QRCode from 'qrcode';
+vi.mock('qrcode', () => ({
+  default: { toDataURL: vi.fn().mockResolvedValue('data:image/png;base64,encoded') },
+}));
 vi.mock('@/engine/adapters/platform/whatsapp/mongo-auth-state.lib.js', () => ({
   deleteMongoWhatsAppAuthState: vi.fn(),
 }));
@@ -9,6 +13,7 @@ import {
   registerWhatsAppSocket,
   requestWhatsAppPairingCode,
   unregisterWhatsAppSocket,
+  updateWhatsAppAttempt,
   WhatsAppPairingRequestTimeoutError,
 } from '@/engine/adapters/platform/whatsapp/auth-state.lib.js';
 
@@ -26,6 +31,56 @@ describe('WhatsApp transient login attempts', () => {
     vi.advanceTimersByTime(5 * 60_000 + 1);
     expect(getWhatsAppAttempt('ttl-owner', 'ttl-session', attempt.id)).toBeNull();
     vi.useRealTimers();
+  });
+
+  it('keeps an active socket available after the attempt TTL', () => {
+    vi.useFakeTimers();
+    const attempt = ensureWhatsAppLoginAttempt('active-owner', 'active-session');
+    registerWhatsAppSocket('active-owner', 'active-session', async () => 'code');
+    vi.advanceTimersByTime(5 * 60_000 + 1);
+    expect(getWhatsAppAttempt('active-owner', 'active-session', attempt.id)).toBe(attempt);
+    vi.useRealTimers();
+  });
+
+  it('keeps the linked status available after the attempt TTL', () => {
+    vi.useFakeTimers();
+    const attempt = ensureWhatsAppLoginAttempt('linked-ttl-owner', 'linked-ttl-session');
+    updateWhatsAppAttempt('linked-ttl-owner', 'linked-ttl-session', { status: 'linked' });
+    vi.advanceTimersByTime(5 * 60_000 + 1);
+    expect(getWhatsAppAttempt('linked-ttl-owner', 'linked-ttl-session', attempt.id)?.status).toBe('linked');
+    vi.useRealTimers();
+  });
+
+  it('publishes an encoded QR only after conversion', async () => {
+    const attempt = ensureWhatsAppLoginAttempt('qr-owner', 'qr-session');
+    updateWhatsAppAttempt('qr-owner', 'qr-session', { qr: 'raw-whatsapp-qr' });
+    expect(attempt.qr).toBeUndefined();
+    await vi.waitFor(() => expect(attempt.status).toBe('qr'));
+    expect(attempt.qr).toBe('data:image/png;base64,encoded');
+  });
+
+  it('does not restore a QR after the connection has linked', async () => {
+    let resolveQr!: (value: string) => void;
+    vi.mocked(QRCode.toDataURL).mockImplementationOnce(() => new Promise<string>((resolve) => { resolveQr = resolve; }) as never);
+    const attempt = ensureWhatsAppLoginAttempt('linked-owner', 'linked-session');
+    updateWhatsAppAttempt('linked-owner', 'linked-session', { qr: 'raw-whatsapp-qr' });
+    updateWhatsAppAttempt('linked-owner', 'linked-session', { status: 'linked' });
+    resolveQr('data:image/png;base64,late');
+    await Promise.resolve();
+    expect(attempt.status).toBe('linked');
+    expect(attempt.qr).toBeUndefined();
+  });
+
+  it('rejects a pairing code returned by a disconnected socket', async () => {
+    let resolveCode!: (value: string) => void;
+    const handler = () => new Promise<string>((resolve) => { resolveCode = resolve; });
+    const attempt = ensureWhatsAppLoginAttempt('race-owner', 'race-session');
+    registerWhatsAppSocket('race-owner', 'race-session', handler);
+    const request = requestWhatsAppPairingCode('race-owner', 'race-session', attempt.id, '+15551234567');
+    unregisterWhatsAppSocket('race-owner', 'race-session', handler);
+    resolveCode('12345678');
+    await expect(request).rejects.toThrow('WhatsApp connection changed');
+    expect(attempt.pairingCode).toBeUndefined();
   });
 
   it('does not call a socket after it has been unregistered', async () => {
