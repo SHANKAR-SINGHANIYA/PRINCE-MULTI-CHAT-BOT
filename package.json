@@ -61,7 +61,7 @@
     "@sapphire/shapeshift": "^4.0.0",
     "@signalapp/libsignal-client": "^0.70.0",
     "@telegraf/types": "^9.2.1",
-    "@whiskeysockets/baileys": "^7.0.0-rc13",
+    "@whiskeysockets/baileys": "^7.0.0",
     "@xaviabot/fb-downloader": "^1.0.14",
     "abort-controller": "^3.0.0",
     "async": "^3.2.6",
